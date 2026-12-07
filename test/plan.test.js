@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { extractUserText, openTurn, planRewind, rewindMask, rewindTarget, REWIND_SOURCE_KIND } from '../src/plan.js'
+import { extractUserImages, extractUserText, openTurn, planRewind, rewindMask, rewindTarget, REWIND_SOURCE_KIND } from '../src/plan.js'
 
 /**
  * Build an ordered session log with contiguous sequence numbers.
@@ -38,17 +38,17 @@ const turn = (n, input, id) => [...start(n), ['user/message', user(id, input)], 
 
 test('a middle message is addressed by its durable id', () => {
   const events = log([...turn(1, 'first', 'm1'), ...turn(2, 'second', 'm2'), ...turn(3, 'third', 'm3')])
-  assert.deepEqual(rewindTarget(events, 'm2'), { kind: 'ok', seq: 8, text: 'second' })
+  assert.deepEqual(rewindTarget(events, 'm2'), { kind: 'ok', seq: 8, text: 'second', images: [] })
 })
 
 test('the newest message keeps its own text, not an earlier one', () => {
   const events = log([...turn(1, 'first', 'm1'), ...turn(2, 'second', 'm2')])
-  assert.deepEqual(rewindTarget(events, 'm2'), { kind: 'ok', seq: 8, text: 'second' })
+  assert.deepEqual(rewindTarget(events, 'm2'), { kind: 'ok', seq: 8, text: 'second', images: [] })
 })
 
 test('the first message is addressable like any other', () => {
   const events = log(turn(1, 'only', 'm1'))
-  assert.deepEqual(rewindTarget(events, 'm1'), { kind: 'ok', seq: 2, text: 'only' })
+  assert.deepEqual(rewindTarget(events, 'm1'), { kind: 'ok', seq: 2, text: 'only', images: [] })
 })
 
 test('a message added while a turn runs stays addressable', () => {
@@ -56,7 +56,7 @@ test('a message added while a turn runs stays addressable', () => {
     ...turn(1, 'first', 'm1'), ...start(2),
     ['user/message', user('m2', 'second')], ['user/message', user('s1', 'steering')], ...end(2),
   ])
-  assert.deepEqual(rewindTarget(events, 's1'), { kind: 'ok', seq: 9, text: 'steering' })
+  assert.deepEqual(rewindTarget(events, 's1'), { kind: 'ok', seq: 9, text: 'steering', images: [] })
 })
 
 test('a replacing message is not a rewind target', () => {
@@ -85,6 +85,72 @@ test('text extraction joins text parts and drops the others', () => {
   assert.equal(extractUserText(event), 'hello\n\nworld')
   assert.equal(extractUserText({ data: { content: [] } }), '')
   assert.equal(extractUserText(undefined), '')
+})
+
+const imageRef = (id = 'sha256:abc') => ({
+  attachmentId: id, mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'image.png',
+})
+
+test('image extraction keeps ordered durable refs and drops malformed parts', () => {
+  const first = imageRef(), second = imageRef('sha256:def')
+  const event = {
+    data: {
+      content: [
+        { type: 'text', text: 'hello' },
+        { type: 'image', attachment: first },
+        { type: 'image', attachment: null },
+        { type: 'image', mediaType: 'image/png', data: 'AA==' },
+        { type: 'image', attachment: second },
+      ],
+    },
+  }
+  assert.deepEqual(extractUserImages(event), [first, second])
+  assert.deepEqual(extractUserImages({ data: { content: [] } }), [])
+  assert.deepEqual(extractUserImages(undefined), [])
+})
+
+test('an image-only message is addressable with no text and its durable refs', () => {
+  const image = imageRef()
+  const events = log([
+    ...start(1),
+    ['user/message', { id: 'img', role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment: image }] }],
+    ...end(1),
+  ])
+  assert.deepEqual(rewindTarget(events, 'img'), { kind: 'ok', seq: 2, text: '', images: [image] })
+})
+
+test('a malformed or unsupported image refuses the whole target before the cut', () => {
+  const invalid = [
+    null,
+    { ...imageRef(), mediaType: 'image/svg+xml' },
+    { ...imageRef(), bytes: undefined },
+    { ...imageRef(), width: 0 },
+    { ...imageRef(), attachmentId: '' },
+    { ...imageRef(), name: 7 },
+    { ...imageRef(), originalDimensions: { width: 1 } },
+  ]
+  for (const attachment of invalid) {
+    const events = log([
+      ...start(1),
+      ['user/message', { id: 'bad', role: 'user', source: { kind: 'user' }, content: [
+        { type: 'text', text: 'keep me' }, { type: 'image', attachment },
+      ] }],
+      ...end(1),
+    ])
+    assert.deepEqual(rewindTarget(events, 'bad'), { kind: 'error', reason: 'unrestorable-attachment' })
+  }
+})
+
+test('a text-and-image message returns both halves of the draft', () => {
+  const image = imageRef()
+  const events = log([
+    ...start(1),
+    ['user/message', { id: 'mixed', role: 'user', source: { kind: 'user' }, content: [
+      { type: 'text', text: 'look at this' }, { type: 'image', attachment: image },
+    ] }],
+    ...end(1),
+  ])
+  assert.deepEqual(rewindTarget(events, 'mixed'), { kind: 'ok', seq: 2, text: 'look at this', images: [image] })
 })
 
 // Regression: a step's numeric fields alone do not prove the target's turn.

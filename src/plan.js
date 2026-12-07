@@ -34,6 +34,70 @@ export function extractUserText(event) {
   return parts.join('\n\n')
 }
 
+/** Image media types the durable Host store and the composer both accept. */
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+/**
+ * Whether one value is a complete, restorable durable image reference.
+ *
+ * The Client later hands this object back to the Session's authorized
+ * `readAttachment`; an incomplete reference would only fail after the cut was
+ * already committed, so it is rejected while the rewind is still reversible.
+ * @param {unknown} attachment - Candidate `content[].attachment`.
+ * @returns {boolean} True for a complete supported image reference.
+ */
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0
+}
+
+function isImageAttachment(attachment) {
+  if (attachment === null || typeof attachment !== 'object') return false
+  if (typeof attachment.attachmentId !== 'string' || attachment.attachmentId.length === 0) return false
+  if (!IMAGE_MEDIA_TYPES.has(attachment.mediaType)) return false
+  if (!positiveInteger(attachment.bytes) || !positiveInteger(attachment.width) || !positiveInteger(attachment.height)) return false
+  if (attachment.name !== undefined && typeof attachment.name !== 'string') return false
+  if (attachment.originalDimensions !== undefined) {
+    const dimensions = attachment.originalDimensions
+    if (dimensions === null || typeof dimensions !== 'object'
+      || !positiveInteger(dimensions.width) || !positiveInteger(dimensions.height)) return false
+  }
+  return true
+}
+
+/**
+ * Split one message's ordered image parts into restorable and malformed ones.
+ * @param {{ data?: { content?: unknown } } | undefined} event - `user/message` event, if any.
+ * @returns {{ images: object[], invalid: boolean }} Valid refs in message order, and whether any image part was rejected.
+ */
+function parseUserImages(event) {
+  const content = event?.data?.content
+  if (!Array.isArray(content)) return { images: [], invalid: false }
+  const images = []
+  let invalid = false
+  for (const part of content) {
+    if (part === null || typeof part !== 'object' || part.type !== 'image') continue
+    if (!isImageAttachment(part.attachment)) { invalid = true; continue }
+    images.push({ ...part.attachment })
+  }
+  return { images, invalid }
+}
+
+/**
+ * Extract the durable image references of a user message.
+ *
+ * Images live in the same ordered `content` array as text but carry no text
+ * payload. They are returned as-is so the Client can read the original bytes
+ * through the session's authorized attachment reader and stage them as draft
+ * attachments. Malformed parts are omitted here; rewindTarget refuses a target
+ * that contains one instead of silently dropping it.
+ *
+ * @param {{ data?: { content?: unknown } } | undefined} event - `user/message` event, if any.
+ * @returns {object[]} Image attachment references in message order.
+ */
+export function extractUserImages(event) {
+  return parseUserImages(event).images
+}
+
 /**
  * Locate the durable user message a rewind starts from.
  *
@@ -42,7 +106,7 @@ export function extractUserText(event) {
  *
  * @param {readonly { type: string, seq: number, surfaceOp?: unknown, data?: unknown }[]} events - Complete raw log.
  * @param {string} messageId - Durable id of the chosen user message.
- * @returns {{ kind: 'ok', seq: number, text: string } | { kind: 'error', reason: string }} Target or a stable reason.
+ * @returns {{ kind: 'ok', seq: number, text: string, images: object[] } | { kind: 'error', reason: string }} Target or a stable reason.
  */
 export function rewindTarget(events, messageId) {
   if (!Array.isArray(events) || events.length === 0) return { kind: 'error', reason: 'empty-log' }
@@ -56,8 +120,10 @@ export function rewindTarget(events, messageId) {
 
   const target = events[index]
   if (!isAppend(target)) return { kind: 'error', reason: 'unknown-message' }
+  const parsed = parseUserImages(target)
+  if (parsed.invalid) return { kind: 'error', reason: 'unrestorable-attachment' }
   const seq = typeof target.seq === 'number' ? target.seq : index
-  return { kind: 'ok', seq, text: extractUserText(target) }
+  return { kind: 'ok', seq, text: extractUserText(target), images: parsed.images }
 }
 
 /**

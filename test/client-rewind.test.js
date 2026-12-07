@@ -33,7 +33,7 @@ function scenario(overrides = {}) {
 test('confirming the preview leaves even actionable files alone by default', async () => {
   const s = scenario()
   await s.run()
-  assert.deepEqual(s.confirmations, [{ text: preview.text, files, revertFiles: false }])
+  assert.deepEqual(s.confirmations, [{ text: preview.text, files, images: [], revertFiles: false }])
   assert.deepEqual(s.requests, [{ ...target, revertFiles: false, previewToken, markerMode: 'notice-v1' }])
   assert.deepEqual(s.masks, [mask])
   assert.deepEqual(s.drafts, ['hello'])
@@ -96,6 +96,87 @@ test('only explicit file opt-in sends true, with skipped paths reported after th
   assert.deepEqual(s.requests, [{ ...target, revertFiles: true, previewToken, markerMode: 'notice-v1' }])
   assert.deepEqual(s.masks, [mask])
   assert.deepEqual(s.notices, [{ key: 'files-skipped', details: [skipped] }])
+})
+
+const image = { attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'image.png' }
+const prepared = [{ name: 'image.png', type: 'image/png' }]
+
+test('a text-and-image rewind stages pre-read images before publishing the text', async () => {
+  const restored = [], preparedInputs = [], order = []
+  const s = scenario({
+    preview: async () => ({ ...preview, images: [image] }),
+    prepareImages: async images => { order.push('prepare'); preparedInputs.push(images); return prepared },
+    truncate: async body => { s.requests.push(body); return { ...committed, images: [image] } },
+    restoreImages: files => { order.push('restore'); restored.push(files) },
+    setDraft: text => { order.push('text'); s.drafts.push(text) },
+  })
+  await s.run()
+  assert.deepEqual(order, ['prepare', 'restore', 'text'])
+  assert.deepEqual(preparedInputs, [[image]])
+  assert.deepEqual(s.drafts, ['hello'])
+  assert.deepEqual(restored, [prepared])
+  assert.deepEqual(s.masks, [mask])
+})
+
+test('an image-only rewind restores an attachment draft without text', async () => {
+  const restored = []
+  const s = scenario({
+    preview: async () => ({ ...preview, text: '', images: [image] }),
+    prepareImages: async () => prepared,
+    truncate: async body => { s.requests.push(body); return { ...committed, text: '', images: [image] } },
+    restoreImages: files => { restored.push(files) },
+  })
+  await s.run()
+  assert.deepEqual(s.drafts, [''])
+  assert.deepEqual(restored, [prepared])
+  assert.deepEqual(s.masks, [mask])
+})
+
+test('an unreadable image refuses confirmation before the irreversible cut', async () => {
+  const s = scenario({
+    preview: async () => ({ ...preview, images: [image] }),
+    prepareImages: async () => { throw new Error('attachment store unavailable') },
+  })
+  await s.run()
+  assert.deepEqual([s.confirmations, s.requests, s.drafts, s.masks], [[], [], [], []])
+  assert.equal(s.notices[0].key, 'attachments-failed')
+})
+
+test('a prepared image set that does not match the preview refuses confirmation', async () => {
+  const s = scenario({
+    preview: async () => ({ ...preview, images: [image] }),
+    prepareImages: async () => [],
+  })
+  await s.run()
+  assert.deepEqual([s.confirmations, s.requests], [[], []])
+  assert.equal(s.notices[0].key, 'attachments-failed')
+})
+
+test('an image restore failure still keeps the confirmed cut and the restored text', async () => {
+  const s = scenario({
+    preview: async () => ({ ...preview, images: [image] }),
+    prepareImages: async () => prepared,
+    truncate: async body => { s.requests.push(body); return { ...committed, images: [image] } },
+    restoreImages: () => { throw new Error('composer unavailable') },
+  })
+  await s.run()
+  assert.deepEqual(s.masks, [mask])
+  assert.deepEqual(s.drafts, ['hello'])
+  assert.equal(s.notices[0].key, 'attachments-failed')
+})
+
+test('a Host that omits the disclosed images does not claim a complete draft', async () => {
+  const restored = []
+  const s = scenario({
+    preview: async () => ({ ...preview, images: [image] }),
+    prepareImages: async () => prepared,
+    truncate: async body => { s.requests.push(body); return committed },
+    restoreImages: files => { restored.push(files) },
+  })
+  await s.run()
+  assert.deepEqual(s.drafts, ['hello'])
+  assert.deepEqual(restored, [])
+  assert.equal(s.notices[0].key, 'attachments-failed')
 })
 
 // small/regression — confirmation commits to a session, not the mounted button.

@@ -20,6 +20,115 @@ test('one confirmation replaces only the chosen message surface suffix and retur
   assert.equal(h.events.length, length + 1)
 })
 
+const imageRef = {
+  attachmentId: 'sha256:abc', mediaType: 'image/png', bytes: 3, width: 1, height: 1, name: 'image.png',
+}
+
+test('an image-only message can be rewound and returns its durable images', async () => {
+  const h = harness()
+  h.session.append('turn/start', { turn: 1 })
+  h.session.append('step/start', { turn: 1, step: 1 })
+  const start = h.session.append('user/message', {
+    id: 'I', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'image', attachment: imageRef }],
+  }, { surfaceOp: 'append' }).seq
+  h.session.append('assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+  }, { surfaceOp: 'append' })
+  h.session.append('step/end', { turn: 1, step: 1 })
+  h.session.append('turn/end', { turn: 1 })
+  const nodes = h.session.surface.nodes.slice()
+
+  const preview = await h.preview('I')
+  assert.equal(preview.ok, true)
+  assert.equal(preview.text, '')
+  assert.deepEqual(preview.images, [imageRef])
+  const result = await h.confirm('I', preview.previewToken)
+  assert.equal(result.ok, true)
+  assert.equal(result.text, '')
+  assert.deepEqual(result.images, [imageRef])
+  const marker = h.events.at(-1)
+  assert.equal(marker.type, 'user/message')
+  assert.deepEqual(marker.data.content, [{ type: 'text', text: 'Conversation rewound.' }])
+  assert.deepEqual(marker.surfaceOp, { op: 'replace', startSeq: start, endSeq: nodes.at(-1) })
+})
+
+test('a text-and-image message returns both halves of the draft after the cut', async () => {
+  const h = harness()
+  h.session.append('turn/start', { turn: 1 })
+  h.session.append('step/start', { turn: 1, step: 1 })
+  h.session.append('user/message', {
+    id: 'M', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: 'look' }, { type: 'image', attachment: imageRef }],
+  }, { surfaceOp: 'append' })
+  h.session.append('assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+  }, { surfaceOp: 'append' })
+  h.session.append('step/end', { turn: 1, step: 1 })
+  h.session.append('turn/end', { turn: 1 })
+
+  const preview = await h.preview('M')
+  assert.equal(preview.ok, true)
+  assert.equal(preview.text, 'look')
+  assert.deepEqual(preview.images, [imageRef])
+  const result = await h.confirm('M', preview.previewToken)
+  assert.equal(result.ok, true)
+  assert.equal(result.text, 'look')
+  assert.deepEqual(result.images, [imageRef])
+})
+
+test('an unrestorable image reference is refused before any cut', async () => {
+  const h = harness()
+  h.session.append('turn/start', { turn: 1 })
+  h.session.append('step/start', { turn: 1, step: 1 })
+  h.session.append('user/message', {
+    id: 'X', role: 'user', source: { kind: 'user' },
+    content: [
+      { type: 'text', text: 'keep me' },
+      { type: 'image', attachment: { ...imageRef, mediaType: 'image/svg+xml' } },
+    ],
+  }, { surfaceOp: 'append' })
+  h.session.append('assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+  }, { surfaceOp: 'append' })
+  h.session.append('step/end', { turn: 1, step: 1 })
+  h.session.append('turn/end', { turn: 1 })
+  const before = h.events.length
+  const preview = await h.preview('X')
+  assert.equal(preview.ok, false)
+  assert.equal(preview.reason, 'unrestorable-attachment')
+  assert.equal(h.events.length, before)
+})
+
+test('a preview is bound to the exact images it disclosed', async () => {
+  const h = harness()
+  h.session.append('turn/start', { turn: 1 })
+  h.session.append('step/start', { turn: 1, step: 1 })
+  h.session.append('user/message', {
+    id: 'I', role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment: imageRef }],
+  }, { surfaceOp: 'append' })
+  h.session.append('assistant/message', {
+    turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+  }, { surfaceOp: 'append' })
+  h.session.append('step/end', { turn: 1, step: 1 })
+  h.session.append('turn/end', { turn: 1 })
+  const target = h.events.find(event => event.type === 'user/message' && event.data.id === 'I')
+  const original = target.data.content[0].attachment
+
+  const preview = await h.preview('I')
+  // A log mutation that keeps seq stable must still invalidate the token; the
+  // confirmation is bound to the images the user actually reviewed.
+  target.data.content[0].attachment = { ...original, attachmentId: 'sha256:other' }
+  const before = h.events.length
+  const stale = await h.confirm('I', preview.previewToken)
+  assert.equal(stale.reason, 'preview-stale')
+  assert.equal(h.events.length, before)
+
+  target.data.content[0].attachment = original
+  const fresh = await h.preview('I')
+  assert.equal((await h.confirm('I', fresh.previewToken)).ok, true)
+})
+
 test('after cutting B, sending C and D, cutting D does not hide C', async () => {
   const h = harness(); h.turn(1, 'A'); const b = h.turn(2, 'B')
   await h.confirm('B', (await h.preview('B')).previewToken)

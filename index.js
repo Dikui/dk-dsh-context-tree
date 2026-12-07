@@ -117,11 +117,13 @@ async function handleRewind(ctx, request, key, confirm) {
     if (openTurn(events) !== undefined) return json({ ok: false, reason: 'session-busy' }, 409)
     target = rewindTarget(events, messageId)
     if (target.kind === 'error') return json({ ok: false, reason: target.reason }, 409)
-    if (!target.text.length) return json({ ok: false, reason: 'empty-message' }, 409)
+    if (!target.text.length && target.images.length === 0) {
+      return json({ ok: false, reason: 'empty-message' }, 409)
+    }
     marker = planRewind(events, session.surface.nodes, target.seq)
     if (marker.kind === 'error') return confirm ? stale() : json({ ok: false, reason: marker.reason }, 409)
     const sign = value => createHmac('sha256', key).update(JSON.stringify(value)).digest('hex')
-    const revision = sign([MARKER_MODE, sessionId, messageId, target.text, seq, marker.options])
+    const revision = sign([MARKER_MODE, sessionId, messageId, target.text, target.images, seq, marker.options])
     if (confirm && previewToken.split(':')[0] !== revision) return stale()
     if (!confirm || revertFiles) {
       files = await planReverts(ctx, session, snapshot, marker.options.sourceEventSeqs)
@@ -136,7 +138,12 @@ async function handleRewind(ctx, request, key, confirm) {
   // No await between the final revision check and append. Includes races with
   // other previews, concurrent confirmations, and turns begun during FS reads.
   if (!isCurrent()) return stale()
-  if (!confirm) return json({ ok: true, markerMode: MARKER_MODE, text: target.text, files: publicFiles(files), previewToken: token })
+  if (!confirm) {
+    return json({
+      ok: true, markerMode: MARKER_MODE, text: target.text, images: target.images,
+      files: publicFiles(files), previewToken: token,
+    })
+  }
   let committed
   try {
     committed = session.append(marker.type, marker.data, marker.options)
@@ -152,7 +159,7 @@ async function handleRewind(ctx, request, key, confirm) {
     // append already happened in memory. Never retry it or mutate files.
     return json({ ok: false, reason: 'flush-failed', mask, text: target.text }, 503)
   }
-  return json({ ok: true, text: target.text, mask,
+  return json({ ok: true, text: target.text, images: target.images, mask,
     ...(revertFiles ? { files: await applyRevert(ctx, session, files) } : {}) })
 }
 

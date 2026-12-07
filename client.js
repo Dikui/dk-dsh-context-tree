@@ -5,7 +5,7 @@
  * previews a rewind to just before that message. Only on confirmation does
  * the Host replace the live surface suffix with the fixed model-visible notice
  * “Conversation rewound.” It neither includes the removed text nor starts
- * a new model request. The original text then lands back in
+ * a new model request. The original text and images then land back in
  * the composer for the user to edit and send again.
  *
  * The Chat paints one row per appended event and never removes a row, so the
@@ -27,8 +27,8 @@ window.__ModuleLoader__.load({
     /** Same-origin route previewing the file changes a rewind would revert. */
     const PREVIEW_ROUTE = '/api/dk-dsh-context-tree/preview'
 
-    const rewindEn = 'This message and everything after it will be removed. Its text will return to the composer. In their place the model will see only “Conversation rewound.” This does not start a model request.'
-    const rewindZh = '这条消息及之后的对话将被移除，原文会回到输入框。模型会看到替代这段对话的固定说明「Conversation rewound.」，其中不含原文，也不会单独发起模型请求。'
+    const rewindEn = 'This message and everything after it will be removed. Its text and any images will return to the composer. In their place the model will see only “Conversation rewound.” This does not start a model request.'
+    const rewindZh = '这条消息及之后的对话将被移除，原文和其中的图片会回到输入框。模型会看到替代这段对话的固定说明「Conversation rewound.」，其中不含原文，也不会单独发起模型请求。'
     const messages = {
       en: {
         rewind: 'Rewind to here',
@@ -39,13 +39,15 @@ window.__ModuleLoader__.load({
         'flush-failed': 'This conversation may already have been rewound, but saving its history was not confirmed. Your draft was kept. No files were changed. Check the conversation before taking further action.',
         'rewind-unconfirmed': 'The rewind result could not be confirmed. Check the conversation and files before trying again.',
         'draft-failed': 'The conversation was rewound, but its text could not be placed in the composer.',
+        'attachments-failed': 'The conversation was rewound, but its images could not be placed in the composer.',
         'mask-failed': 'The conversation was rewound, but the visible history could not be updated. Reload to check it.',
         'files-skipped': 'The conversation was rewound. Some files were not reverted:',
         'files-unconfirmed': 'The conversation was rewound, but the file results could not be confirmed.',
         'partial-turn': 'Choose the first user message of a complete turn to rewind.',
         'missing-step-position': 'The start of this turn could not be located. Only the first user message of a precisely located turn can be rewound.',
         'empty-log': 'This conversation has no history yet',
-        'empty-message': 'This message has no text to rewind to',
+        'empty-message': 'This message has no content to restore',
+        'unrestorable-attachment': 'This message contains an image this version cannot restore. Nothing was rewound.',
         'unknown-message': 'This message is no longer available',
         'not-surface-node': 'This message is no longer in the model context',
         'session-busy': 'Wait for the current reply to finish',
@@ -56,6 +58,7 @@ window.__ModuleLoader__.load({
         forbidden: 'The request was rejected',
         'body-too-large': 'The request was too large',
         'method-not-allowed': 'The request was rejected',
+        imagesToRestore: 'Images returning to the composer: {count}',
         confirmTitle: 'Confirm rewind',
         confirmBody: rewindEn + ' Files stay unchanged unless you select the file option.',
         confirmBodyNoFiles: rewindEn,
@@ -94,13 +97,15 @@ window.__ModuleLoader__.load({
         'flush-failed': '当前会话可能已经回退，但历史记录是否保存尚未确认。原草稿保留，文件未改动。请先检查会话状态。',
         'rewind-unconfirmed': '未能确认回退结果。请先检查会话及文件状态，再决定是否重试。',
         'draft-failed': '会话已回退，但消息文字未能放入输入框。',
+        'attachments-failed': '会话已回退，但图片未能放入输入框。',
         'mask-failed': '会话已回退，但页面上的历史未能更新。请刷新后查看。',
         'files-skipped': '会话已回退，以下文件未还原：',
         'files-unconfirmed': '会话已回退，但文件还原结果未能确认。',
         'partial-turn': '仅支持按整轮回退，请选择这一轮的首条用户消息。',
         'missing-step-position': '无法准确定位这轮对话的起点。仅支持从可准确定位的整轮首条用户消息回退。',
         'empty-log': '这个会话还没有历史',
-        'empty-message': '这条消息没有可回退的文字',
+        'empty-message': '这条消息没有可恢复的内容',
+        'unrestorable-attachment': '这条消息包含当前版本无法恢复的图片，未执行回退。',
         'unknown-message': '这条消息已不可用',
         'not-surface-node': '这条消息已不在模型上下文中',
         'session-busy': '当前回复还没结束，请稍后再试',
@@ -111,6 +116,7 @@ window.__ModuleLoader__.load({
         forbidden: '请求被拒绝',
         'body-too-large': '请求过大',
         'method-not-allowed': '请求被拒绝',
+        imagesToRestore: '将回到输入框的图片：{count}',
         confirmTitle: '确认回退',
         confirmBody: rewindZh + '默认不改动文件。勾选后仅尝试还原符合条件的更改。',
         confirmBodyNoFiles: rewindZh,
@@ -324,6 +330,153 @@ window.__ModuleLoader__.load({
       MutationObserver: typeof MutationObserver === 'function' ? MutationObserver : undefined,
     })
 
+    /* dc:attach:start */
+    const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+    /**
+     * Whether one value is a complete durable image reference.
+     * @param {unknown} image - Candidate reference.
+     * @returns {boolean} True when the restorer can read it.
+     */
+    function isImageReference(image) {
+      return image !== null && typeof image === 'object'
+        && typeof image.attachmentId === 'string' && image.attachmentId.length > 0
+        && IMAGE_MEDIA_TYPES.has(image.mediaType)
+    }
+
+    /**
+     * Browser filename for a durable reference.
+     * @param {object} image - Durable image reference.
+     * @returns {string} Sanitized display name or a media-type fallback.
+     */
+    function imageFileName(image) {
+      if (typeof image.name === 'string' && image.name.length > 0) return image.name
+      return `image.${image.mediaType === 'image/jpeg' ? 'jpg' : image.mediaType.slice('image/'.length)}`
+    }
+
+    /**
+     * Read durable image bytes into browser Files before a rewind is confirmed.
+     *
+     * Reading before confirmation keeps the irreversible cut and the async
+     * attachment read in separate phases: a failure here refuses the rewind
+     * instead of discovering unreadable images after the log was replaced.
+     * Nothing is registered or sent.
+     *
+     * @param {object} options - Read inputs.
+     * @param {object} options.session - Outward Session face with `readAttachment`.
+     * @param {readonly object[]} options.images - Durable image references.
+     * @param {(bytes: Uint8Array, name: string, mediaType: string) => object} [options.makeFile] - Browser File factory.
+     * @returns {Promise<object[]>} Files in message order.
+     */
+    async function prepareDraftImages({ session, images, makeFile }) {
+      if (!Array.isArray(images) || images.length === 0) return []
+      if (session === null || typeof session !== 'object' || typeof session.readAttachment !== 'function') {
+        throw new Error('attachments: no readable session')
+      }
+      const createFile = makeFile ?? ((bytes, name, mediaType) => new File([bytes], name, { type: mediaType }))
+      const files = []
+      for (const image of images) {
+        if (!isImageReference(image)) throw new Error('attachments: malformed image reference')
+        const result = await session.readAttachment(image)
+        if (result?.ok !== true || !(result.value?.data instanceof Uint8Array)) {
+          throw new Error('attachments: image read failed')
+        }
+        files.push(createFile(result.value.data, imageFileName(image), image.mediaType))
+      }
+      return files
+    }
+
+    /**
+     * Stage already-read image files as browser-owned composer drafts.
+     *
+     * Synchronous by construction: the caller holds the Files before the
+     * confirmed cut, so publishing attachments and text cannot be interleaved
+     * with a user submit.
+     *
+     * @param {object} options - Stage inputs.
+     * @param {string} options.sessionId - Session that owns the draft.
+     * @param {object} options.session - Outward Session face.
+     * @param {object} options.conversation - Conversation service with draft attachment registration.
+     * @param {readonly object[]} options.files - Browser Files in message order.
+     * @param {(ids: readonly string[]) => boolean} options.addAttachments - Publish the ids in the composer.
+     * @param {() => boolean} [options.canRestore] - Whether the Session is still the confirmed target.
+     * @returns {number} Number of image drafts added.
+     */
+    function restoreDraftAttachments({ sessionId, session, conversation, files, addAttachments, canRestore }) {
+      if (!Array.isArray(files) || files.length === 0) return 0
+      if (conversation === null || typeof conversation !== 'object'
+        || typeof conversation.createDrafts !== 'function') {
+        throw new Error('attachments: draft registration is unavailable')
+      }
+      if (typeof addAttachments !== 'function') throw new Error('attachments: composer is unavailable')
+      if (typeof canRestore === 'function' && canRestore() !== true) return 0
+
+      // A subagent continuation sends image bytes inline instead of staging an
+      // upload; the ordinary composer registers an upload immediately.
+      const snapshot = typeof session?.getSnapshot === 'function' ? session.getSnapshot() : undefined
+      const uploadImages = snapshot?.subagent === undefined || snapshot.subagent === null
+      const drafts = conversation.createDrafts(sessionId, files, uploadImages)
+      const ids = Array.isArray(drafts) ? drafts.map(draft => draft?.id).filter(id => typeof id === 'string') : []
+      if (!Array.isArray(drafts) || drafts.length !== files.length || ids.length !== drafts.length) {
+        if (Array.isArray(drafts) && typeof conversation.releaseDraftAttachments === 'function') {
+          conversation.releaseDraftAttachments(drafts)
+        }
+        throw new Error('attachments: draft registration failed')
+      }
+      if (typeof canRestore === 'function' && canRestore() !== true) {
+        if (typeof conversation.releaseDraftAttachments === 'function') conversation.releaseDraftAttachments(drafts)
+        return 0
+      }
+      let added = false
+      try {
+        added = addAttachments(ids) === true
+      } finally {
+        if (!added && typeof conversation.releaseDraftAttachments === 'function') {
+          conversation.releaseDraftAttachments(drafts)
+        }
+      }
+      if (!added) throw new Error('attachments: composer did not add the draft')
+      return ids.length
+    }
+
+    /**
+     * Bind image preparation and staging to the live Session and Conversation
+     * services. Services resolve lazily at gesture time so plugin load order
+     * does not matter; `canRestore` aborts staging after the user switches.
+     *
+     * @param {object} options - Live service bindings.
+     * @param {object} options.ctx - Client plugin context.
+     * @param {string} options.sessionId - Session that owns the restored draft.
+     * @param {{ addAttachments: (ids: readonly string[]) => boolean }} options.inputActions - Composer face.
+     * @param {() => boolean} [options.canRestore] - Whether the Session is still the confirmed target.
+     * @param {(bytes: Uint8Array, name: string, mediaType: string) => object} [options.makeFile] - Browser File factory.
+     * @returns {{ prepare: (images: readonly object[]) => Promise<object[]>, restore: (files: readonly object[]) => number }} Restorer.
+     */
+    function createDraftImageRestorer({ ctx, sessionId, inputActions, canRestore, makeFile }) {
+      return {
+        prepare(images) {
+          return prepareDraftImages({
+            session: ctx?.sessions?.binding?.(sessionId)?.session,
+            images,
+            makeFile,
+          })
+        },
+        restore(files) {
+          let conversation
+          try { conversation = ctx?.get?.('conversation') } catch { /* reported by the restorer */ }
+          return restoreDraftAttachments({
+            sessionId,
+            session: ctx?.sessions?.binding?.(sessionId)?.session,
+            conversation,
+            files,
+            addAttachments: ids => inputActions.addAttachments(ids),
+            canRestore,
+          })
+        },
+      }
+    }
+    /* dc:attach:end */
+
     /** Rewind glyph, drawn like the neighbouring Chat action icons. */
     const ICON = '<svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"'
       + ' stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
@@ -418,7 +571,22 @@ window.__ModuleLoader__.load({
       const { files, previewToken, markerMode } = preview
       if (markerMode !== 'notice-v1' || typeof previewToken !== 'string' || !previewToken.trim()) return o.report('preview-unavailable')
       if (!Array.isArray(files) || typeof preview.text !== 'string') return o.report('plan-failed')
-      const choice = await o.choose({ text: preview.text, files, revertFiles: false })
+      const previewImages = Array.isArray(preview.images) ? preview.images : []
+      // Read image bytes before the confirmation commits the irreversible cut.
+      // A read failure then refuses the rewind instead of losing images after
+      // it; the confirmed path can stage the Files synchronously.
+      let preparedImages = []
+      if (previewImages.length > 0) {
+        try {
+          preparedImages = await o.prepareImages(previewImages)
+          if (!Array.isArray(preparedImages) || preparedImages.length !== previewImages.length) throw new Error()
+        } catch {
+          if (o.isCurrent()) o.report('attachments-failed')
+          return
+        }
+        if (!o.isCurrent()) return
+      }
+      const choice = await o.choose({ text: preview.text, files, images: previewImages, revertFiles: false })
       if (!o.isCurrent() || typeof choice !== 'boolean') return
       const revertFiles = choice && files.some(canRevert)
       let outcome
@@ -444,11 +612,24 @@ window.__ModuleLoader__.load({
       // transcript and file feedback independent so none hides another failure.
       try { o.applyMask(outcome.mask) } catch { o.report('mask-failed') }
       if (!o.sameSession()) return
+      // Stage the pre-read Files before publishing the text. Both calls are
+      // synchronous, so no user submit can interleave between them.
+      if (preparedImages.length > 0) {
+        const images = Array.isArray(outcome.images) ? outcome.images : []
+        const sameImages = images.length === previewImages.length
+          && images.every((image, index) => image?.attachmentId === previewImages[index]?.attachmentId)
+        if (!sameImages) o.report('attachments-failed')
+        else {
+          try { o.restoreImages(preparedImages) } catch { if (o.sameSession()) o.report('attachments-failed') }
+          if (!o.sameSession()) return
+        }
+      }
       try {
         if (typeof outcome.text !== 'string') throw new Error()
         o.setDraft(outcome.text)
       } catch { o.report('draft-failed') }
-      if (!o.sameSession() || !revertFiles) return
+      if (!o.sameSession()) return
+      if (!revertFiles) return
       if (!Array.isArray(outcome.files) || outcome.files.length !== files.length ||
           outcome.files.some(file => typeof file?.path !== 'string' || typeof file.status !== 'string')) {
         return o.report('files-unconfirmed')
@@ -555,6 +736,7 @@ window.__ModuleLoader__.load({
      * already provides focus trapping, Escape handling and a backdrop.
      * @param {object} options - Dialog inputs.
      * @param {string} options.text - Target message from this preview.
+     * @param {object[]} options.images - Durable images returning to the composer.
      * @param {object[]} options.files - Previewed file plans.
      * @param {boolean} options.revertFiles - Initial file choice (off).
      * @param {Function} options.tr - Translator.
@@ -563,7 +745,7 @@ window.__ModuleLoader__.load({
      * @returns {{close: () => void}} Handle.
      */
     function openDialog(options) {
-      const { files, tr, onConfirm, onDismiss } = options
+      const { files, images = [], tr, onConfirm, onDismiss } = options
       const dialog = document.createElement('dialog')
       dialog.className = 'dk-ct-dialog'
       dialog.setAttribute('aria-labelledby', 'dk-ct-dialog-title')
@@ -590,7 +772,14 @@ window.__ModuleLoader__.load({
       const excerpt = document.createElement('blockquote')
       excerpt.className = 'dk-ct-excerpt'
       excerpt.textContent = options.text.length > 240 ? options.text.slice(0, 240) + '…' : options.text
-      body.append(description, excerpt)
+      body.append(description)
+      if (excerpt.textContent.length > 0) body.append(excerpt)
+      if (images.length > 0) {
+        const imageNote = document.createElement('p')
+        imageNote.className = 'dk-ct-desc'
+        imageNote.textContent = tr('imagesToRestore').replace('{count}', String(images.length))
+        body.append(imageNote)
+      }
 
       const actionable = files.some(canRevert)
       let checkbox = null
@@ -819,6 +1008,13 @@ window.__ModuleLoader__.load({
           if (isCurrent()) settle('failed', title)
         }
 
+        // The Host returns durable image refs, not browser drafts. Read their
+        // bytes through this Session's authorized attachment reader and let the
+        // Conversation service own the fresh browser-side draft attachments.
+        const imageRestorer = createDraftImageRestorer({
+          ctx: props.ctx, sessionId, inputActions, canRestore: owner.sameSession,
+        })
+
         async function rewind() {
           if (locked || !isCurrent()) return
           locked = true
@@ -831,6 +1027,8 @@ window.__ModuleLoader__.load({
               truncate: body => { settle('busy', tr('planning')); return post(TRUNCATE_ROUTE, body) },
               applyMask: owner.applyMask,
               setDraft: text => inputActions.setDraft(text),
+              prepareImages: images => imageRestorer.prepare(images),
+              restoreImages: files => imageRestorer.restore(files),
             })
           } catch {
             if (isCurrent()) report('plan-failed')
@@ -948,7 +1146,7 @@ window.__ModuleLoader__.load({
           // The row only exists for real user messages; every other chain entry
           // gets no icon and no DOM seat at all.
           select: props => (props?.kind === 'user' ? props : null),
-        }, props => h(RowAction, { ...props, tr, session }))), 'dk-dsh-context-tree: message action')
+        }, props => h(RowAction, { ...props, tr, session, ctx }))), 'dk-dsh-context-tree: message action')
       },
     }
   },
